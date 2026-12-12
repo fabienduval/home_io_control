@@ -37,6 +37,7 @@
 #include <optional>
 #include <ranges>
 #include <span>
+#include <tuple>
 #include <string>
 #include <utility>
 #include <variant>
@@ -1224,7 +1225,8 @@ void HeaterController::check_heater_model(const std::string &device_id, uint8_t 
 
 void HeaterController::enable_clock_sync(const std::string &device_id) {
   const IoDevice *dev = this->registry_.get(device_id);
-  if (dev == nullptr || !has_feature(dev->features, device_feature::HEATER_CLOCK))
+  if (dev == nullptr || (!has_feature(dev->features, device_feature::HEATER_CLOCK) &&
+                         !has_feature(dev->features, device_feature::HOT_WATER_CLOCK)))
     return;
   this->clock_sync_.try_emplace(device_id);
 }
@@ -1276,12 +1278,19 @@ void HeaterController::check_heater_clock(const std::string &device_id, uint8_t 
   if (state.no_clock || state.write_failed || state.does_not_stay)
     return;
   const IoDevice *dev = this->registry_.get(device_id);
-  if (dev == nullptr || !has_feature(dev->features, device_feature::HEATER_CLOCK))
+  if (dev == nullptr)
+    return;
+  const bool water_heater_clock = has_feature(dev->features, device_feature::HOT_WATER_CLOCK);
+  if (!water_heater_clock && !has_feature(dev->features, device_feature::HEATER_CLOCK))
     return;
   if (state.next_check_ms && !decisions::clock_check_due(millis(), *state.next_check_ms))
     return;
   if (!this->hub_time_())
     return;  // the time source has no valid time yet: asked again at the next poll
+  if (water_heater_clock) {
+    this->write_dhw_clock_(device_id, state);  // its clock reads back empty: written, never read (ADR 0162)
+    return;
+  }
 
   DecodedHeaterClock heater;
   switch (this->read_heater_clock_(device_id, max_tries, ReadJudging::JUDGED, heater)) {
@@ -1321,6 +1330,38 @@ void HeaterController::check_heater_clock(const std::string &device_id, uint8_t 
     return;
   }
   this->set_heater_clock_(device_id, state, heater);
+}
+
+void HeaterController::write_dhw_clock_(const std::string &device_id, ClockSyncState &state) {
+  const IoDevice *dev = this->registry_.get(device_id);
+  const std::optional<HeaterClock> now = this->hub_time_();
+  if (dev == nullptr || !now)
+    return;  // nothing was sent; the next poll tries again
+  uint8_t payload[HEATER_CLOCK_PAYLOAD_SIZE];
+  const size_t payload_len = encode_clock_register_write(DHW_REGISTER_HIGH_BYTE, DHW_CLOCK_REGISTER, *now, payload);
+  IoFrame request;
+  if (payload_len == 0 ||
+      !create_write_private(request, this->node_id_, dev->node_id, dev->low_power, payload, payload_len)) {
+    ESP_LOGW(detail::TAG, "Device %s: the clock write could not be built from the hub's time %s", device_id.c_str(),
+             format_heater_clock(*now).c_str());
+    return;
+  }
+  // Not send_heating_command(): that arms the post-write poll of a setting, which a clock has no use for.
+  IoFrame response;
+  if (this->exchange_heating_(device_id, "clock", request, response, EXCHANGE_RETRY_COUNT) !=
+      HeatingExchangeEnd::ACKNOWLEDGED) {
+    ESP_LOGW(detail::TAG, "Device %s: the heater did not acknowledge its clock write (%s); sent again at the next poll",
+             device_id.c_str(), format_heater_clock(*now).c_str());
+    return;
+  }
+  if (state.written) {
+    ESP_LOGD(detail::TAG, "Device %s: clock written: %s", device_id.c_str(), format_heater_clock(*now).c_str());
+  } else {
+    ESP_LOGI(detail::TAG, "Device %s: clock set to %s (written each hour; this heater's clock cannot be read back)",
+             device_id.c_str(), format_heater_clock(*now).c_str());
+  }
+  state.written = true;
+  state.next_check_ms = millis() + decisions::HEATER_CLOCK_CHECK_INTERVAL_MS;
 }
 
 void HeaterController::set_heater_clock_(const std::string &device_id, ClockSyncState &state,
@@ -1371,6 +1412,115 @@ void HeaterController::set_heater_clock_(const std::string &device_id, ClockSync
            format_heater_clock(before.clock).c_str(), format_heater_clock(after.clock).c_str());
   state.next_check_ms = millis() + decisions::HEATER_CLOCK_CHECK_INTERVAL_MS;
   state.sets_in_a_row++;
+}
+
+HeaterWriteStepResult HeaterController::set_dhw_away(const std::string &device_id,
+                                                     const std::optional<HeaterClock> &from, const HeaterClock &until,
+                                                     std::string *why) {
+  const auto refuse = [&](HeaterWriteStepResult result, const std::string &reason) {
+    ESP_LOGW(detail::TAG, "Absence until %s for device %s: %s", format_heater_clock(until).c_str(), device_id.c_str(),
+             reason.c_str());
+    if (why != nullptr)
+      *why = reason;
+    return result;
+  };
+  const IoDevice *dev = this->registry_.get(device_id);
+  if (dev == nullptr || !*this->initialized_)
+    return refuse(HeaterWriteStepResult::NOT_SENT, "the device is not known to the hub, or the hub is not set up");
+  if (!has_feature(dev->features, device_feature::HOT_WATER_AWAY_FLAG))
+    return refuse(HeaterWriteStepResult::NOT_SENT,
+                  "the device is no water heater whose absence is a register (io_model: electric_water_heater)");
+  if (!heater_clock_is_valid(until) || (from && !heater_clock_is_valid(*from)))
+    return refuse(HeaterWriteStepResult::NOT_SENT, "the start or the end is not a date and time");
+  const std::optional<HeaterClock> now = this->hub_time_();
+  if (!from && !now)
+    return refuse(HeaterWriteStepResult::NOT_SENT,
+                  "the hub has no time to start the absence from (give a start, or set time_id: on home_io_control: "
+                  "to a time source that has the time)");
+  const HeaterClock start = from.value_or(now.value_or(HeaterClock{}));
+  if (!heater_clock_before(start, until))
+    return refuse(HeaterWriteStepResult::NOT_SENT, "the end is not after the start " + format_heater_clock(start));
+  if (now && !heater_clock_before(*now, until))
+    return refuse(HeaterWriteStepResult::NOT_SENT, "the end is not after the hub's time " + format_heater_clock(*now));
+
+  // The two dates, start then end, each acknowledged before the next frame goes out; the flag is written last, as the
+  // bridge does, so the heater has its dates when the absence is programmed.
+  struct DateWrite {
+    uint8_t register_low;
+    const HeaterClock *clock;
+    const char *label;
+  };
+  const DateWrite dates[] = {{DHW_ABSENCE_START_REGISTER, &start, "absence start"},
+                             {DHW_ABSENCE_END_REGISTER, &until, "absence end"}};
+  for (const DateWrite &date : dates) {
+    uint8_t payload[HEATER_CLOCK_PAYLOAD_SIZE];
+    const size_t payload_len =
+        encode_clock_register_write(DHW_REGISTER_HIGH_BYTE, date.register_low, *date.clock, payload);
+    const IoDevice *target = this->registry_.get(device_id);
+    IoFrame request;
+    if (target == nullptr || payload_len == 0 ||
+        !create_write_private(request, this->node_id_, target->node_id, target->low_power, payload, payload_len))
+      return refuse(HeaterWriteStepResult::NOT_SENT, std::string("the ") + date.label + " write could not be built");
+    IoFrame response;
+    if (this->exchange_heating_(device_id, date.label, request, response, EXCHANGE_RETRY_COUNT) !=
+        HeatingExchangeEnd::ACKNOWLEDGED)
+      return refuse(HeaterWriteStepResult::NOT_ACKNOWLEDGED,
+                    std::string("the heater did not acknowledge the ") + date.label + " write");
+  }
+
+  const HeaterWriteStepResult flag =
+      this->send_heating_command(device_id, DeviceRegister::DHW_AWAY_FLAG, DHW_AWAY_FLAG_DATED);
+  if (flag != HeaterWriteStepResult::ACCEPTED)
+    return refuse(flag, flag == HeaterWriteStepResult::NOT_SENT
+                            ? "the away flag was not sent; the log says why"
+                            : "the heater took the dates but did not acknowledge the away flag");
+  ESP_LOGI(detail::TAG, "Device %s: absence from %s until %s", device_id.c_str(), format_heater_clock(start).c_str(),
+           format_heater_clock(until).c_str());
+  // The dates are the ones the heater acknowledged; the poll reads them back from it while the flag holds.
+  if (IoDevice *written = this->registry_.get(device_id); written != nullptr)
+    written->dhw_absence = DhwAbsenceWindow{.start = start, .end = until};
+  // The entity shows what the heater holds: the flag is read back (a missed read-back does not undo the writes; the
+  // next poll reads it). The read-back notifies the entities.
+  float read_back = 0.0F;
+  (void) this->read_back_heating_register_(device_id, DeviceRegister::DHW_AWAY_FLAG, &read_back);
+  return HeaterWriteStepResult::ACCEPTED;
+}
+
+void HeaterController::read_dhw_absence_(const std::string &device_id, uint8_t max_tries) {
+  IoDevice *dev = this->registry_.get(device_id);
+  if (dev == nullptr || !has_feature(dev->features, device_feature::HOT_WATER_AWAY_FLAG))
+    return;
+  if (reading_wire(*dev, DeviceReading::HOT_WATER_AWAY) != DHW_AWAY_FLAG_DATED) {
+    // No dated absence held: the registers may still hold the dates of an earlier one, which nothing shows.
+    if (dev->dhw_absence) {
+      dev->dhw_absence.reset();
+      this->registry_.notify(device_id);
+    }
+    return;
+  }
+  DhwAbsenceWindow window;
+  for (const auto &[register_low, clock, label] :
+       {std::tuple{DHW_ABSENCE_START_REGISTER, &window.start, "absence start"},
+        std::tuple{DHW_ABSENCE_END_REGISTER, &window.end, "absence end"}}) {
+    IoFrame reply;
+    if (!this->read_private_register(device_id, DHW_REGISTER_HIGH_BYTE, register_low, label, reply, max_tries))
+      return;  // a miss keeps the dates already known; the next poll reads them again
+    const std::optional<DecodedHeaterClock> decoded = decode_heater_clock(std::span<const uint8_t>(
+        reply.data + PRIVATE_REGISTER_VALUE_OFFSET, reply.data_len - PRIVATE_REGISTER_VALUE_OFFSET));
+    if (!decoded || !decoded->fields_valid) {
+      ESP_LOGW(detail::TAG, "Device %s: register 0x%02X%02X (%s) answered no date and time; the dates are not shown",
+               device_id.c_str(), DHW_REGISTER_HIGH_BYTE, register_low, label);
+      return;
+    }
+    *clock = decoded->clock;
+  }
+  dev = this->registry_.get(device_id);  // the exchanges block; the record is looked up again
+  if (dev == nullptr || dev->dhw_absence == window)
+    return;
+  ESP_LOGI(detail::TAG, "Device %s: dated absence from %s until %s", device_id.c_str(),
+           format_heater_clock(window.start).c_str(), format_heater_clock(window.end).c_str());
+  dev->dhw_absence = window;
+  this->registry_.notify(device_id);
 }
 
 void HeaterController::poll_temperature_in_force_(const std::string &device_id, const HeatingProfile &profile,
@@ -1608,6 +1758,13 @@ bool HeaterController::poll_dhw_(const std::string &device_id) {
     if (ok) {
       for (const DeviceRegister fn : reads_of(ReadingPoll::ONCE_AFTER_BOOT))
         this->read_dhw_reading(device_id, fn, max_tries);
+    }
+
+    // The dates of a dated absence, while the away flag just read says one is held (ADR 0161), then the clock the
+    // absence runs on, for a heater that asked (ADR 0162). Neither has a result.
+    if (ok) {
+      this->read_dhw_absence_(device_id, max_tries);
+      this->check_heater_clock(device_id, max_tries);
     }
     return ok;
   });
